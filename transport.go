@@ -31,9 +31,10 @@ const (
 	// Time for the TLS handshake with https upstreams.
 	tlsHandshakeTimeout = 3 * time.Second
 
-	// Time from sending the request until the upstream starts answering
-	// (status line + headers). This is the one that catches a hung upstream.
-	responseHeaderTimeout = 10 * time.Second
+	// Default time from sending the request until the upstream starts
+	// answering (status line + headers). This is the one that catches a hung
+	// upstream. Passed in through Options so tests can use a tiny value.
+	defaultResponseHeaderTimeout = 10 * time.Second
 
 	// How long an unused connection stays in the pool before being closed.
 	idleConnTimeout = 90 * time.Second
@@ -43,7 +44,7 @@ const (
 	maxIdleConnsPerHost = 100
 )
 
-func newTransport() *http.Transport {
+func newTransport(responseHeaderTimeout time.Duration) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,

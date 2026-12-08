@@ -1,12 +1,23 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"distributed-api-gateway/internal/config"
 )
+
+// shutdownTimeout is how long a graceful shutdown waits for in-flight
+// requests to finish. It is larger than defaultRequestTimeout (gateway.go), so any
+// request that was already running, retries included, has time to complete.
+// It also fits in Kubernetes' default 30s grace period before SIGKILL.
+const shutdownTimeout = 20 * time.Second
 
 func main() {
 	cfg, err := config.Load("config.json")
@@ -16,10 +27,11 @@ func main() {
 
 	log.Printf("Loaded %d routes", len(cfg.Routes))
 
-	gateway, err := NewGateway(cfg.Routes)
+	gateway, err := NewGateway(cfg.Routes, DefaultOptions())
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer gateway.Close()
 
 	server := &http.Server{
 		Addr:    ":8080",
@@ -37,9 +49,52 @@ func main() {
 		// limited by responseHeaderTimeout in transport.go.
 	}
 
-	log.Println("Gateway running on port 8080")
+	// Graceful shutdown (M3.4). SIGINT (Ctrl+C) and SIGTERM (docker stop,
+	// Kubernetes, kill <pid>) no longer kill the process at once: they cancel
+	// this context instead, so we can stop calmly. SIGKILL (kill -9) can't be
+	// caught; nothing can be done about it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
+	// The server runs in its own goroutine so main is free to wait for the
+	// signal. If it fails to start (e.g. port already in use), the error
+	// comes back through the channel.
+	serverErr := make(chan error, 1)
+
+	go func() {
+		log.Println("Gateway running on port 8080")
+		serverErr <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serverErr:
+		// ListenAndServe only returns ErrServerClosed after Shutdown/Close;
+		// anything else here means the server could not run at all.
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+		return
+
+	case <-ctx.Done():
 	}
+
+	// Restore the default signal behavior: a second Ctrl+C now kills the
+	// process immediately, for when you don't want to wait.
+	stop()
+
+	log.Printf("Shutdown signal received: finishing in-flight requests (up to %s)", shutdownTimeout)
+
+	// Shutdown closes the listener (no new connections), closes idle
+	// keep-alive connections, then waits for active requests to finish.
+	// It does NOT cancel them; it only waits, up to shutdownCtx's deadline.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		// Deadline passed with requests still running: cut them off.
+		log.Printf("Graceful shutdown timed out (%v): forcing remaining connections closed", err)
+		server.Close()
+	}
+
+	log.Println("Gateway stopped")
 }

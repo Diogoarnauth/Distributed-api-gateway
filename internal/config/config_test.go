@@ -94,6 +94,33 @@ func TestValidate(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "Valid rate limit",
+			config: Config{Routes: []Route{{
+				Path:      "/api/orders",
+				Upstreams: []string{"http://localhost:8081"},
+				RateLimit: &RateLimit{RequestsPerSecond: 10, Burst: 20},
+			}}},
+			wantErr: false,
+		},
+		{
+			name: "Rate limit with zero rate",
+			config: Config{Routes: []Route{{
+				Path:      "/api/orders",
+				Upstreams: []string{"http://localhost:8081"},
+				RateLimit: &RateLimit{RequestsPerSecond: 0, Burst: 20},
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "Rate limit with zero burst",
+			config: Config{Routes: []Route{{
+				Path:      "/api/orders",
+				Upstreams: []string{"http://localhost:8081"},
+				RateLimit: &RateLimit{RequestsPerSecond: 10, Burst: 0},
+			}}},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

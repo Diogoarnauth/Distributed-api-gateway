@@ -31,6 +31,17 @@ type Route struct {
 	// Empty means the path is forwarded unchanged.
 	StripPrefix string   `json:"strip_prefix,omitempty"`
 	Upstreams   []string `json:"upstreams"`
+
+	// RateLimit limits how many requests each client (by IP) may send to
+	// this route. nil (not in the JSON) means no limit.
+	RateLimit *RateLimit `json:"rate_limit,omitempty"`
+}
+
+// RateLimit configures a token bucket per client: the bucket holds up to
+// Burst tokens and refills at RequestsPerSecond; each request takes one.
+type RateLimit struct {
+	RequestsPerSecond float64 `json:"requests_per_second"`
+	Burst             int     `json:"burst"`
 }
 
 func Load(path string) (*Config, error) {
@@ -72,6 +83,15 @@ func (c *Config) Validate() error {
 
 		if err := validateStripPrefix(route); err != nil {
 			return err
+		}
+
+		if rl := route.RateLimit; rl != nil {
+			if rl.RequestsPerSecond <= 0 || rl.Burst < 1 {
+				return fmt.Errorf(
+					"route %q: rate_limit needs requests_per_second > 0 and burst >= 1",
+					route.Path,
+				)
+			}
 		}
 
 		if len(route.Upstreams) == 0 {

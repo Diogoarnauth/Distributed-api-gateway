@@ -20,12 +20,18 @@
 // Whether a failed attempt may be retried is decided by internal/retry: the
 // policy (is it safe?) and the route's budget (are retries within ~10% of
 // the traffic?).
+//
+// Each upstream also has a circuit breaker (internal/breaker). When picking
+// an upstream, the ones whose breaker is open are skipped, so a broken
+// upstream stops costing every request a timeout. If every breaker of the
+// route is open, the request fails at once with errNoHealthyUpstream (503).
 
 package main
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,8 +42,13 @@ import (
 	"time"
 
 	"distributed-api-gateway/internal/balancer"
+	"distributed-api-gateway/internal/breaker"
 	"distributed-api-gateway/internal/retry"
 )
+
+// errNoHealthyUpstream: every upstream of the route has its breaker open.
+// The proxy answers 503 right away instead of trying a known-broken one.
+var errNoHealthyUpstream = errors.New("no healthy upstream: all circuit breakers are open")
 
 const (
 	// maxAttempts counts the first try: 2 means at most one retry, so a
@@ -61,18 +72,66 @@ const (
 
 type retryTransport struct {
 	upstreams []*url.URL
+	breakers  []*breaker.Breaker // breakers[i] guards upstreams[i]
 	balancer  *balancer.RoundRobin
 	budget    *retry.Budget     // per route: one route's failures don't spend another's
 	next      http.RoundTripper // the real http.Transport with the timeouts
 }
 
-func newRetryTransport(upstreams []*url.URL, next http.RoundTripper) *retryTransport {
+func newRetryTransport(upstreams []*url.URL, next http.RoundTripper, opts Options) *retryTransport {
+	breakers := make([]*breaker.Breaker, len(upstreams))
+
+	for i, u := range upstreams {
+		host := u.Host
+		breakers[i] = breaker.New(opts.BreakerThreshold, opts.BreakerCooldown, func(from, to breaker.State) {
+			log.Printf("Circuit breaker for %s: %s -> %s", host, from, to)
+		})
+	}
+
 	return &retryTransport{
 		upstreams: upstreams,
+		breakers:  breakers,
 		balancer:  balancer.NewRoundRobin(),
 		budget:    retry.NewBudget(retryBudgetRatio, retryBudgetMax),
 		next:      next,
 	}
+}
+
+// pick returns the index of the next upstream whose breaker lets a request
+// through, in round-robin order, skipping open ones. -1 means all are open.
+// A breaker that said yes must later get exactly one Record.
+func (t *retryTransport) pick() int {
+	for range t.upstreams {
+		i := t.balancer.Next(len(t.upstreams))
+
+		if t.breakers[i].Allow() {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// breakerResult turns an attempt's outcome into what the breaker counts.
+func breakerResult(req *http.Request, resp *http.Response, err error) breaker.Result {
+	// Our side ended it (client left, total budget ran out): that says
+	// nothing about the upstream's health.
+	if req.Context().Err() != nil {
+		return breaker.Neutral
+	}
+
+	if err != nil {
+		return breaker.Failure // connection error, timeout, reset
+	}
+
+	switch resp.StatusCode {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return breaker.Failure // the upstream says it can't serve now
+	}
+
+	// Anything else, 4xx and 500 included: the upstream is alive and
+	// answering; those are about the request, not about its health.
+	return breaker.Success
 }
 
 func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -91,8 +150,13 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	hasKey := req.Header.Get("Idempotency-Key") != ""
 
+	i := t.pick()
+	if i < 0 {
+		return nil, errNoHealthyUpstream
+	}
+
 	for attempt := 1; ; attempt++ {
-		target := t.upstreams[t.balancer.Next(len(t.upstreams))]
+		target := t.upstreams[i]
 
 		// A RoundTripper must not modify the request it receives, so each
 		// attempt works on its own copy.
@@ -104,6 +168,9 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 
 		resp, err := t.next.RoundTrip(out)
+
+		// Tell this upstream's breaker how it went.
+		t.breakers[i].Record(breakerResult(req, resp, err))
 
 		outcome := retry.Attempt{
 			Method:            req.Method,
@@ -138,6 +205,17 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, err
 		}
 
+		// Next upstream for the retry, skipping open breakers. If none is
+		// left, return this attempt's result as it is.
+		next := t.pick()
+		if next < 0 {
+			log.Printf(
+				"Not retrying %s %s: no healthy upstream left (attempt %d to %s failed: %s)",
+				req.Method, req.URL.Path, attempt, target.Host, reason,
+			)
+			return resp, err
+		}
+
 		log.Printf(
 			"Retrying %s %s: attempt %d to %s failed (%s)",
 			req.Method, req.URL.Path, attempt, target.Host, reason,
@@ -148,9 +226,13 @@ func (t *retryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 
 		if err := waitBackoff(req.Context()); err != nil {
-			// Client left or total budget ran out while waiting.
+			// Client left or total budget ran out while waiting. The
+			// picked upstream was never tried: no verdict for its breaker.
+			t.breakers[next].Record(breaker.Neutral)
 			return nil, err
 		}
+
+		i = next
 	}
 }
 

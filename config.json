@@ -6,7 +6,11 @@
       "upstreams": [
         "http://localhost:8081",
         "http://localhost:8082"
-      ]
+      ],
+      "rate_limit": {
+        "requests_per_second": 10,
+        "burst": 20
+      }
     },
     {
       "path": "/api/users",
