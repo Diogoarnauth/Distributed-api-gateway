@@ -14,8 +14,8 @@
 // retryTransport. Rewrite runs after the proxy has cleaned the headers
 // (including any X-Forwarded-* sent by the client, which could be fake), so
 // anything we add here reaches the upstream intact. If the final attempt
-// fails, ErrorHandler logs the error and answers 503 if every upstream's
-// circuit breaker is open, 499 if the client left, 504 Gateway Timeout when
+// fails, ErrorHandler logs the error and answers 503 if every upstream is at
+// its concurrency limit or has its circuit breaker open, 499 if the client left, 504 Gateway Timeout when
 // a time limit was hit, or 502 Bad Gateway for any other failure
 // (connection refused, reset, ...).
 
@@ -45,6 +45,15 @@ func newReverseProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 
 			// Every upstream of the route has its circuit breaker open:
 			// fail fast instead of waiting on a known-broken upstream.
+			// Every usable upstream is at its concurrency limit: reject at
+			// once rather than pile more on. Not logged per request: under
+			// overload that would flood the log (metrics come in M6).
+			if errors.Is(err, errUpstreamsAtCapacity) {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Upstream at capacity", http.StatusServiceUnavailable)
+				return
+			}
+
 			if errors.Is(err, errNoHealthyUpstream) {
 				log.Printf("No healthy upstream for %s %s", r.Method, r.URL.Path)
 				http.Error(w, "No healthy upstream", http.StatusServiceUnavailable)

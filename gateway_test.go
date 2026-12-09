@@ -555,3 +555,229 @@ func TestRateLimit(t *testing.T) {
 		}
 	}
 }
+
+// --- M4.2: concurrency limit ------------------------------------------------
+
+// slowBodyUpstream sends status + headers at once, then holds the body until
+// release is closed. hits counts requests that reached it.
+func slowBodyUpstream(t *testing.T, release <-chan struct{}, hits *atomic.Int64) string {
+	t.Helper()
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush() // headers reach the gateway now...
+		<-release                // ...the body only later
+		fmt.Fprint(w, "done")
+	}))
+	t.Cleanup(up.Close)
+
+	return up.URL
+}
+
+// holdRequest starts a GET that returns once the headers arrive and keeps
+// reading the body in the background; the returned WaitGroup is done when
+// the body has been fully read.
+func holdRequest(t *testing.T, url string) *sync.WaitGroup {
+	t.Helper()
+
+	headers := make(chan struct{})
+	var done sync.WaitGroup
+	done.Add(1)
+
+	go func() {
+		defer done.Done()
+
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Error(err)
+			close(headers)
+			return
+		}
+		close(headers)
+
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}()
+
+	<-headers
+	return &done
+}
+
+func TestConcurrencyLimitHoldsSlotUntilBodyEnds(t *testing.T) {
+	release := make(chan struct{})
+	var hits atomic.Int64
+
+	gw := startGateway(t, fastOptions, config.Route{
+		Path:           "/download",
+		Upstreams:      []string{slowBodyUpstream(t, release, &hits)},
+		MaxConcurrency: 2,
+	})
+
+	// Two requests whose headers already arrived but whose bodies are still
+	// streaming: both slots must still be taken.
+	first := holdRequest(t, gw+"/download")
+	second := holdRequest(t, gw+"/download")
+
+	resp, err := http.Get(gw + "/download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusServiceUnavailable || string(body) != "Upstream at capacity\n" {
+		t.Fatalf("3rd request: got %d %q, want 503 \"Upstream at capacity\"", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") != "1" {
+		t.Errorf("Retry-After = %q, want \"1\"", resp.Header.Get("Retry-After"))
+	}
+	if hits.Load() != 2 {
+		t.Errorf("upstream got %d requests, want 2: the rejected one must not reach it", hits.Load())
+	}
+
+	// Bodies finish -> slots are released -> new requests get through.
+	close(release)
+	first.Wait()
+	second.Wait()
+
+	if got := send(t, "GET", gw+"/download", ""); got.status != 200 || got.body != "done" {
+		t.Fatalf("after the bodies ended: got %d %q, want 200 \"done\"", got.status, got.body)
+	}
+}
+
+func TestFullUpstreamIsSkipped(t *testing.T) {
+	release := make(chan struct{})
+	var slowHits atomic.Int64
+
+	gw := startGateway(t, fastOptions, config.Route{
+		Path:           "/orders",
+		Upstreams:      []string{slowBodyUpstream(t, release, &slowHits), echoUpstream(t, "B")},
+		MaxConcurrency: 1,
+	})
+
+	// Request 1 takes the slow upstream's only slot and keeps it.
+	held := holdRequest(t, gw+"/orders")
+
+	// At the end: let its body finish, THEN wait for it (in this order:
+	// waiting first would wait forever).
+	defer func() {
+		close(release)
+		held.Wait()
+	}()
+
+	// Request 2: round-robin points to B anyway.
+	// Request 3: round-robin points to the slow one, which is full -> skipped -> B.
+	for i := 2; i <= 3; i++ {
+		got := send(t, "GET", gw+"/orders", "")
+		if got.status != 200 || !strings.HasPrefix(got.body, "B ") {
+			t.Fatalf("request %d: got %d %q, want 200 from B", i, got.status, got.body)
+		}
+	}
+
+	if slowHits.Load() != 1 {
+		t.Errorf("full upstream got %d requests, want 1", slowHits.Load())
+	}
+}
+
+// queuedRoute is one slow upstream with a single slot and a queue in front.
+func queuedRoute(upstream string, maxWaiting, maxWaitMs int) config.Route {
+	return config.Route{
+		Path:           "/orders",
+		Upstreams:      []string{upstream},
+		MaxConcurrency: 1,
+		Queue:          &config.Queue{MaxWaiting: maxWaiting, MaxWaitMs: maxWaitMs},
+	}
+}
+
+func TestQueueWaitsThenSheds(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	releaseAll := func() { once.Do(func() { close(release) }) }
+	var hits atomic.Int64
+
+	gw := startGateway(t, fastOptions, queuedRoute(slowBodyUpstream(t, release, &hits), 1, 1500))
+
+	// A takes the only slot and keeps it until release.
+	held := holdRequest(t, gw+"/orders")
+	defer func() {
+		releaseAll()
+		held.Wait()
+	}()
+
+	// B finds the upstream full and waits in the queue (its only place).
+	type answer struct {
+		status int
+		body   string
+		err    error
+	}
+	queued := make(chan answer, 1)
+	go func() {
+		resp, err := http.Get(gw + "/orders")
+		if err != nil {
+			queued <- answer{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		queued <- answer{resp.StatusCode, string(body), err}
+	}()
+	time.Sleep(100 * time.Millisecond) // let B reach the queue
+
+	// C: slot taken AND queue full -> rejected at once (load shedding).
+	start := time.Now()
+	resp, err := http.Get(gw + "/orders")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("C: got %d (Retry-After %q), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if waited := time.Since(start); waited > 500*time.Millisecond {
+		t.Errorf("C waited %s, want an immediate rejection", waited)
+	}
+
+	// A finishes -> its slot goes to B, which gets a normal answer.
+	releaseAll()
+	select {
+	case got := <-queued:
+		if got.err != nil || got.status != 200 || got.body != "done" {
+			t.Fatalf("B: got %d %q (%v), want 200 \"done\"", got.status, got.body, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("B never got the freed slot")
+	}
+
+	if hits.Load() != 2 {
+		t.Errorf("upstream got %d requests, want 2 (A and B; C never reached it)", hits.Load())
+	}
+}
+
+func TestQueueWaitIsBoundedInTime(t *testing.T) {
+	release := make(chan struct{})
+	var hits atomic.Int64
+
+	gw := startGateway(t, fastOptions, queuedRoute(slowBodyUpstream(t, release, &hits), 10, 100))
+
+	held := holdRequest(t, gw+"/orders")
+	defer func() {
+		close(release)
+		held.Wait()
+	}()
+
+	// Room in the queue, but the slot never frees: give up after max_wait_ms.
+	start := time.Now()
+	got := send(t, "GET", gw+"/orders", "")
+	waited := time.Since(start)
+
+	if got.status != http.StatusServiceUnavailable {
+		t.Fatalf("got %d %q, want 503", got.status, got.body)
+	}
+	if waited < 90*time.Millisecond || waited > time.Second {
+		t.Errorf("waited %s, want about 100ms", waited)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("upstream got %d requests, want 1", hits.Load())
+	}
+}

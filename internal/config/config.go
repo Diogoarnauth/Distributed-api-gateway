@@ -35,6 +35,22 @@ type Route struct {
 	// RateLimit limits how many requests each client (by IP) may send to
 	// this route. nil (not in the JSON) means no limit.
 	RateLimit *RateLimit `json:"rate_limit,omitempty"`
+
+	// MaxConcurrency caps how many requests may be in flight at once to EACH
+	// upstream of this route. 0 (not in the JSON) means no limit.
+	MaxConcurrency int `json:"max_concurrency,omitempty"`
+
+	// Queue lets requests wait briefly for a free slot when every upstream
+	// is at MaxConcurrency, instead of being rejected at once. nil means no
+	// queue (reject at once). Requires MaxConcurrency.
+	Queue *Queue `json:"queue,omitempty"`
+}
+
+// Queue bounds the wait for a slot in both size and time: at most MaxWaiting
+// requests wait, each for at most MaxWaitMs milliseconds.
+type Queue struct {
+	MaxWaiting int `json:"max_waiting"`
+	MaxWaitMs  int `json:"max_wait_ms"`
 }
 
 // RateLimit configures a token bucket per client: the bucket holds up to
@@ -83,6 +99,20 @@ func (c *Config) Validate() error {
 
 		if err := validateStripPrefix(route); err != nil {
 			return err
+		}
+
+		if route.MaxConcurrency < 0 {
+			return fmt.Errorf("route %q: max_concurrency must be >= 0", route.Path)
+		}
+
+		if q := route.Queue; q != nil {
+			if route.MaxConcurrency == 0 {
+				return fmt.Errorf("route %q: queue needs max_concurrency (nothing to wait for without it)", route.Path)
+			}
+
+			if q.MaxWaiting < 1 || q.MaxWaitMs < 1 {
+				return fmt.Errorf("route %q: queue needs max_waiting >= 1 and max_wait_ms >= 1", route.Path)
+			}
 		}
 
 		if rl := route.RateLimit; rl != nil {

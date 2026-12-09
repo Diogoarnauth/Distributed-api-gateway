@@ -90,7 +90,7 @@ func NewGateway(routes []config.Route, opts Options) (*Gateway, error) {
 		// The route's retryTransport owns its upstreams, their circuit
 		// breakers and its round-robin balancer, and wraps the shared
 		// http.Transport.
-		var handler http.Handler = newReverseProxy(newRetryTransport(upstreams, transport, opts))
+		var handler http.Handler = newReverseProxy(newRetryTransport(upstreams, transport, opts, route))
 
 		// Routes with a rate_limit get the middleware in front of their
 		// proxy, with their own limiter (one bucket per client IP).

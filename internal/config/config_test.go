@@ -121,6 +121,44 @@ func TestValidate(t *testing.T) {
 			}}},
 			wantErr: true,
 		},
+		{
+			name: "Negative max concurrency",
+			config: Config{Routes: []Route{{
+				Path:           "/api/orders",
+				Upstreams:      []string{"http://localhost:8081"},
+				MaxConcurrency: -1,
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "Valid queue",
+			config: Config{Routes: []Route{{
+				Path:           "/api/orders",
+				Upstreams:      []string{"http://localhost:8081"},
+				MaxConcurrency: 10,
+				Queue:          &Queue{MaxWaiting: 10, MaxWaitMs: 200},
+			}}},
+			wantErr: false,
+		},
+		{
+			name: "Queue without max concurrency",
+			config: Config{Routes: []Route{{
+				Path:      "/api/orders",
+				Upstreams: []string{"http://localhost:8081"},
+				Queue:     &Queue{MaxWaiting: 10, MaxWaitMs: 200},
+			}}},
+			wantErr: true,
+		},
+		{
+			name: "Queue with zero wait",
+			config: Config{Routes: []Route{{
+				Path:           "/api/orders",
+				Upstreams:      []string{"http://localhost:8081"},
+				MaxConcurrency: 10,
+				Queue:          &Queue{MaxWaiting: 10, MaxWaitMs: 0},
+			}}},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
