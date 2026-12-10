@@ -159,6 +159,22 @@ func TestValidate(t *testing.T) {
 			}}},
 			wantErr: true,
 		},
+		{
+			name: "Valid trusted proxies",
+			config: Config{
+				Routes:         []Route{{Path: "/api/orders", Upstreams: []string{"http://localhost:8081"}}},
+				TrustedProxies: []string{"172.16.0.0/12", "10.0.0.5"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "Invalid trusted proxy",
+			config: Config{
+				Routes:         []Route{{Path: "/api/orders", Upstreams: []string{"http://localhost:8081"}}},
+				TrustedProxies: []string{"nginx"},
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

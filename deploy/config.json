@@ -1,0 +1,11 @@
+{
+  "trusted_proxies": ["172.28.0.10"],
+  "routes": [
+    {
+      "path": "/api/orders",
+      "strip_prefix": "/api",
+      "upstreams": ["http://upstream:8081"],
+      "rate_limit": { "requests_per_second": 10, "burst": 10 }
+    }
+  ]
+}

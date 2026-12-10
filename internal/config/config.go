@@ -18,10 +18,18 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"distributed-api-gateway/internal/clientip"
 )
 
 type Config struct {
 	Routes []Route `json:"routes"`
+
+	// TrustedProxies are the proxies in front of the gateway (our load
+	// balancer), as CIDRs or IPs. Only requests coming from them may tell us
+	// the real client IP in X-Forwarded-For (see internal/clientip). Empty
+	// means the gateway faces clients directly and the header is ignored.
+	TrustedProxies []string `json:"trusted_proxies,omitempty"`
 }
 
 type Route struct {
@@ -82,6 +90,10 @@ func Load(path string) (*Config, error) {
 func (c *Config) Validate() error {
 	if len(c.Routes) == 0 {
 		return fmt.Errorf("at least one route is required")
+	}
+
+	if _, err := clientip.New(c.TrustedProxies); err != nil {
+		return err
 	}
 
 	seen := make(map[string]bool)

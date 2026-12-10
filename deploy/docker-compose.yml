@@ -1,0 +1,42 @@
+# M5: several gateway instances behind a load balancer.
+#
+#   client -> lb (nginx, localhost:8080) -> gateway x3 -> upstream
+#
+#   docker compose -f deploy/docker-compose.yml up --build -d
+#   docker compose -f deploy/docker-compose.yml up -d --scale gateway=1   # just one
+#   docker compose -f deploy/docker-compose.yml down
+services:
+  upstream:
+    build: ..
+    image: distributed-api-gateway:dev
+    command: ["slowupstream", "-addr", ":8081", "-delay", "10ms", "-max", "0"]
+
+  gateway:
+    build: ..
+    image: distributed-api-gateway:dev
+    command: ["gateway", "-config", "/etc/gateway/config.json", "-addr", ":8080"]
+    volumes:
+      - ./config.json:/etc/gateway/config.json:ro
+    # 3 identical copies. Docker's DNS answers "gateway" with all 3 IPs.
+    deploy:
+      replicas: 3
+    depends_on: [upstream]
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:8080:80" # only reachable from this machine
+    depends_on: [gateway]
+    networks:
+      default:
+        # Fixed IP: it's the only proxy the gateways trust (trusted_proxies
+        # in config.json), so they believe the X-Forwarded-For it writes.
+        ipv4_address: 172.28.0.10
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

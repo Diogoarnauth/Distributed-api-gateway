@@ -28,17 +28,27 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"slices"
+
+	"distributed-api-gateway/internal/clientip"
 )
 
-func newReverseProxy(transport http.RoundTripper) *httputil.ReverseProxy {
+func newReverseProxy(transport http.RoundTripper, clients *clientip.Resolver) *httputil.ReverseProxy {
 
 	proxy := &httputil.ReverseProxy{
 		Transport: transport,
 
 		Rewrite: func(r *httputil.ProxyRequest) {
+			// Behind our own load balancer, keep the chain it sent so the
+			// upstream also sees the real client ("client, lb"). From
+			// anyone else the header could be fake, so it stays dropped.
+			// (Only when there IS a chain: a nil value would tell
+			// SetXForwarded to omit the header altogether.)
+			if prior := r.In.Header.Values("X-Forwarded-For"); len(prior) > 0 && clients.IsTrustedPeer(r.In) {
+				r.Out.Header["X-Forwarded-For"] = slices.Clone(prior)
+			}
 
-			r.SetXForwarded()
-
+			r.SetXForwarded() // appends the IP of whoever connected to us
 		},
 
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {

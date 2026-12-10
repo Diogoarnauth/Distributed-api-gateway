@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -20,21 +21,25 @@ import (
 const shutdownTimeout = 20 * time.Second
 
 func main() {
-	cfg, err := config.Load("config.json")
+	configPath := flag.String("config", "config.json", "path to the routes config file")
+	addr := flag.String("addr", ":8080", "address to listen on")
+	flag.Parse()
+
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	log.Printf("Loaded %d routes", len(cfg.Routes))
 
-	gateway, err := NewGateway(cfg.Routes, DefaultOptions())
+	gateway, err := NewGateway(*cfg, DefaultOptions())
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer gateway.Close()
 
 	server := &http.Server{
-		Addr:    ":8080",
+		Addr:    *addr,
 		Handler: newMux(gateway, cfg.Routes),
 		// Client -> gateway limits (gateway -> upstream ones are in transport.go).
 		// ReadHeaderTimeout: max time to receive the request headers (Slowloris).
@@ -62,7 +67,7 @@ func main() {
 	serverErr := make(chan error, 1)
 
 	go func() {
-		log.Println("Gateway running on port 8080")
+		log.Printf("Gateway running on %s", *addr)
 		serverErr <- server.ListenAndServe()
 	}()
 

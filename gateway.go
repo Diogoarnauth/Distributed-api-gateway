@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"distributed-api-gateway/internal/clientip"
 	"distributed-api-gateway/internal/config"
 	"distributed-api-gateway/internal/ratelimit"
 	"distributed-api-gateway/internal/router"
@@ -62,8 +63,15 @@ type Gateway struct {
 	stop context.CancelFunc
 }
 
-func NewGateway(routes []config.Route, opts Options) (*Gateway, error) {
+func NewGateway(cfg config.Config, opts Options) (*Gateway, error) {
+	routes := cfg.Routes
 	resolver := router.NewResolver(routes)
+
+	// Who the client is (its IP), also behind our load balancer.
+	clients, err := clientip.New(cfg.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
 
 	// One http.Transport for everything: one shared connection pool and the
 	// same timeouts for every upstream (see transport.go).
@@ -90,7 +98,7 @@ func NewGateway(routes []config.Route, opts Options) (*Gateway, error) {
 		// The route's retryTransport owns its upstreams, their circuit
 		// breakers and its round-robin balancer, and wraps the shared
 		// http.Transport.
-		var handler http.Handler = newReverseProxy(newRetryTransport(upstreams, transport, opts, route))
+		var handler http.Handler = newReverseProxy(newRetryTransport(upstreams, transport, opts, route), clients)
 
 		// Routes with a rate_limit get the middleware in front of their
 		// proxy, with their own limiter (one bucket per client IP).
@@ -98,7 +106,7 @@ func NewGateway(routes []config.Route, opts Options) (*Gateway, error) {
 			limiter := ratelimit.New(rl.RequestsPerSecond, rl.Burst)
 			go limiter.RunCleanup(ctx, rateLimitCleanupInterval, rateLimitIdle)
 
-			handler = rateLimitMiddleware(limiter, handler)
+			handler = rateLimitMiddleware(limiter, clients, handler)
 		}
 
 		proxies[route.Path] = handler

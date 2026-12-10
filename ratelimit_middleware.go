@@ -15,16 +15,20 @@
 package main
 
 import (
-	"net"
 	"net/http"
 	"strconv"
 
+	"distributed-api-gateway/internal/clientip"
 	"distributed-api-gateway/internal/ratelimit"
 )
 
-func rateLimitMiddleware(limiter *ratelimit.Limiter, next http.Handler) http.Handler {
+// The client is identified by its IP (clients.ClientIP): the TCP
+// connection's IP, or, behind our own load balancer (trusted_proxies), the
+// IP the load balancer wrote in X-Forwarded-For. Never a header the client
+// could fake to dodge the limit (see internal/clientip).
+func rateLimitMiddleware(limiter *ratelimit.Limiter, clients *clientip.Resolver, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ok, wait := limiter.Allow(clientIP(r))
+		ok, wait := limiter.Allow(clients.ClientIP(r))
 
 		if !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(ratelimit.RetryAfterSeconds(wait)))
@@ -34,18 +38,4 @@ func rateLimitMiddleware(limiter *ratelimit.Limiter, next http.Handler) http.Han
 
 		next.ServeHTTP(w, r)
 	})
-}
-
-// clientIP identifies the client by the IP of its TCP connection
-// (r.RemoteAddr, "ip:port"). Never by X-Forwarded-For: that header is text
-// the client writes, so an abuser could send a different fake IP on every
-// request and never be limited. (Behind our own load balancer in M5, we'll
-// need to trust the X-Forwarded-For that IT writes, and only that.)
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-
-	return host
 }

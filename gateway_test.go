@@ -117,18 +117,24 @@ func downUpstream(t *testing.T) string {
 func startGateway(t *testing.T, opts Options, routes ...config.Route) string {
 	t.Helper()
 
-	cfg := config.Config{Routes: routes}
+	return startGatewayConfig(t, opts, config.Config{Routes: routes})
+}
+
+// startGatewayConfig is startGateway with a whole config (e.g. trusted proxies).
+func startGatewayConfig(t *testing.T, opts Options, cfg config.Config) string {
+	t.Helper()
+
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("invalid test config: %v", err)
 	}
 
-	gw, err := NewGateway(routes, opts)
+	gw, err := NewGateway(cfg, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(gw.Close)
 
-	front := httptest.NewServer(newMux(gw, routes))
+	front := httptest.NewServer(newMux(gw, cfg.Routes))
 	t.Cleanup(front.Close)
 
 	return front.URL
@@ -779,5 +785,77 @@ func TestQueueWaitIsBoundedInTime(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Errorf("upstream got %d requests, want 1", hits.Load())
+	}
+}
+
+// --- M5.1: client IP behind a load balancer ---------------------------------
+
+// xffUpstream answers with the X-Forwarded-For header it received.
+func xffUpstream(t *testing.T) string {
+	t.Helper()
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.Header.Get("X-Forwarded-For"))
+	}))
+	t.Cleanup(up.Close)
+
+	return up.URL
+}
+
+func limitedRoute(upstream string) config.Route {
+	return config.Route{
+		Path:      "/orders",
+		Upstreams: []string{upstream},
+		RateLimit: &config.RateLimit{RequestsPerSecond: 1, Burst: 1}, // 1 request each
+	}
+}
+
+// The test client connects from 127.0.0.1, so trusting 127.0.0.1 makes it
+// play the load balancer: X-Forwarded-For says which client it forwards.
+func TestRateLimitBehindLoadBalancer(t *testing.T) {
+	gw := startGatewayConfig(t, fastOptions, config.Config{
+		Routes:         []config.Route{limitedRoute(xffUpstream(t))},
+		TrustedProxies: []string{"127.0.0.1"},
+	})
+
+	steps := []struct {
+		name, xff string
+		want      int
+	}{
+		{"client A", "203.0.113.1", 200},
+		{"client A again: its bucket is empty", "203.0.113.1", 429},
+		{"client B has its own bucket", "203.0.113.2", 200},
+		{"client A faking the left part is still A", "9.9.9.9, 203.0.113.1", 429},
+	}
+
+	for _, s := range steps {
+		if got := send(t, "GET", gw+"/orders", "", "X-Forwarded-For", s.xff); got.status != s.want {
+			t.Errorf("%s: got %d, want %d", s.name, got.status, s.want)
+		}
+	}
+
+	// The upstream gets the whole chain: the client, then the hop that
+	// connected to the gateway.
+	gw2 := startGatewayConfig(t, fastOptions, config.Config{
+		Routes:         []config.Route{route("/orders", xffUpstream(t))},
+		TrustedProxies: []string{"127.0.0.1"},
+	})
+	if got := send(t, "GET", gw2+"/orders", "", "X-Forwarded-For", "203.0.113.2"); got.body != "203.0.113.2, 127.0.0.1" {
+		t.Errorf("upstream saw X-Forwarded-For %q, want \"203.0.113.2, 127.0.0.1\"", got.body)
+	}
+}
+
+// Without trusted_proxies the header is ignored: changing it on every request
+// doesn't get a client a new bucket, and it doesn't reach the upstream.
+func TestFakeForwardedForIsIgnored(t *testing.T) {
+	gw := startGateway(t, fastOptions, limitedRoute(xffUpstream(t)))
+
+	first := send(t, "GET", gw+"/orders", "", "X-Forwarded-For", "1.1.1.1")
+	if first.status != 200 || first.body != "127.0.0.1" {
+		t.Fatalf("first: got %d %q, want 200 with X-Forwarded-For \"127.0.0.1\" only", first.status, first.body)
+	}
+
+	if got := send(t, "GET", gw+"/orders", "", "X-Forwarded-For", "2.2.2.2"); got.status != 429 {
+		t.Errorf("fake new IP: got %d, want 429 (same client, same bucket)", got.status)
 	}
 }
